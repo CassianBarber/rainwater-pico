@@ -23,7 +23,7 @@ def _publish_bytes(self, topic, msg, retain=False, qos=0):
     return _umqtt_publish(self, topic, msg, retain, qos)
 MQTTClient.publish = _publish_bytes
 
-VERSION = "2026-10-26f"          # bump this in every new main.py you publish
+VERSION = "2026-12-20a"          # bump this in every new main.py you publish
 
 # ---------------- CONFIG ----------------
 # Wi-Fi networks and MQTT login live in secrets.py on the Pico, so updating
@@ -46,15 +46,20 @@ TANKS = [
         "adc_pin": 26,
         "shunt_ohms": 150.0,
         "range_mm": 1000,          # probe full scale (0-1 m)
-        "probe_offset_mm": 0,     # probe sensing face height above tank floor
-        "litres_per_mm": 4.8,      # IBC ~1.2 x 1.0 m inside; refine from a known fill
-        "capacity_l": 4000,
+        # Probe raised off the floor 2026-12-20 so its range reaches the top of the tank.
+        # 92 mm is worked out from the readings below - if your tape says otherwise, set
+        # probe_offset_mm to the tape value and cal_ref_mm to (890 - that value).
+        "probe_offset_mm": 92,     # probe sensing face height above tank floor
+        "full_depth_mm": 940,      # water depth from floor at the overflow / true full line
+        "capacity_l": 4000,        # 4 IBCs at full_depth_mm; litres scale linearly with depth
+        "sat_ma": 20.15,           # probe output tops out about here (20.22 mA seen) - "at least full"
         # Two-point calibration, using the "sensor signal" mA that HA shows.
-        # Bench test 2026-10-04: dry 3.96 mA, 235 mm of water 8.42 mA.
-        # Delete these three lines to fall back to the nominal 4-20 mA = range_mm.
+        # Zero: bench test 2026-10-04, probe dry 3.96 mA.
+        # Reference: 2026-12-20, water 890 mm from floor (tape) = 798 mm above probe, 19.10 mA.
+        # (The old bench point, 235 mm = 8.42 mA, sits on the same line.)
         "cal_zero_ma": 3.96,       # reading with probe dry / zero depth
-        "cal_ref_ma": 8.42,        # reading at a known depth
-        "cal_ref_mm": 235,         # that known depth, tip of probe to water surface
+        "cal_ref_ma": 19.10,       # reading at a known depth
+        "cal_ref_mm": 798,         # that known depth, tip of probe to water surface
     },
     # Float sender example (resistance divider: 3V3 -> r_ref -> pin -> sender -> GND)
     # {"id": "gather1", "name": "Gathering tank 1", "type": "float", "adc_pin": 27,
@@ -119,8 +124,10 @@ def measure(t, adc):
             above = (ma - 4) / 16 * t["range_mm"]
         raw_depth = above + t["probe_offset_mm"]     # unclamped, can go negative (diagnostic)
         depth = max(0.0, above) + t["probe_offset_mm"]
-        litres = min(depth * t["litres_per_mm"], t["capacity_l"])
+        full = t.get("full_depth_mm", t["range_mm"])
+        litres = min(depth, full) / full * t["capacity_l"]
         diag = round(ma, 2)
+        top = "ON" if ma >= t.get("sat_ma", 99) else "OFF"
     else:
         if raw >= 65000:
             return {"litres": None, "percent": None, "depth_mm": None,
@@ -129,11 +136,12 @@ def measure(t, adc):
         litres = interp(t["cal"], ohms)
         depth = raw_depth = None
         diag = round(ohms, 1)
+        top = "OFF"
     return {"litres": round(litres),
             "percent": round(100 * litres / t["capacity_l"], 1),
             "depth_mm": None if depth is None else round(depth),
             "depth_raw_mm": None if raw_depth is None else round(raw_depth, 1),
-            "diag": diag, "fault": "OFF"}
+            "diag": diag, "fault": "OFF", "top_of_range": top}
 
 _temp_adc = ADC(4)                     # RP2350 on-chip temperature sensor
 def read_temp_c():
@@ -170,6 +178,13 @@ def publish_discovery(c):
                      entity_category="diagnostic")
         c.publish(f"homeassistant/binary_sensor/{NODE_ID}_{UID}/{t['id']}_fault/config",
                   json.dumps(fault), retain=True)
+        if t["type"] == "loop":                      # probe maxed out = level is at least this high
+            top = dict(base_cfg, name=f"{t['name']} probe at top of range",
+                       unique_id=f"{NODE_ID}_{UID}_{t['id']}_top", state_topic=state,
+                       value_template="{{ value_json.top_of_range }}",
+                       entity_category="diagnostic", icon="mdi:arrow-collapse-up")
+            c.publish(f"homeassistant/binary_sensor/{NODE_ID}_{UID}/{t['id']}_top/config",
+                      json.dumps(top), retain=True)
     rssi = dict(base_cfg, name="Wi-Fi signal", unique_id=f"{NODE_ID}_{UID}_rssi",
                 state_topic=f"{BASE}/rssi", unit_of_measurement="dBm",
                 device_class="signal_strength", entity_category="diagnostic",
